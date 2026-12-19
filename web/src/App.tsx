@@ -1,18 +1,9 @@
 /**
  * Totem Battery Monitor
- *
  * Automatic USB serial reconnection.
- *
- * Features:
- * - Remembers the last successfully connected serial port
- * - Attempts automatic reconnection on page load
- * - Supports multiple authorized serial ports
- * - Preserves manual USB connection
- * - Preserves the existing battery dashboard
  */
 
 import { useEffect, useRef, useState } from "react";
-
 import "./App.css";
 
 import {
@@ -31,13 +22,10 @@ import {
 export const SUBSYSTEM_IDENTIFIER =
   BATTERY_HISTORY_SUBSYSTEM;
 
-/* --------------------------------------------------
-   Web Serial types
--------------------------------------------------- */
+/* Web Serial types */
 
 interface TotemSerialPort {
   open(options: { baudRate: number }): Promise<void>;
-
   close(): Promise<void>;
 
   getInfo(): {
@@ -46,21 +34,17 @@ interface TotemSerialPort {
   };
 
   readonly readable: ReadableStream<Uint8Array> | null;
-
   readonly writable: WritableStream<Uint8Array> | null;
 }
 
 interface TotemSerialAPI {
   getPorts(): Promise<TotemSerialPort[]>;
-
-  requestPort(
-    options?: {
-      filters?: Array<{
-        usbVendorId: number;
-        usbProductId?: number;
-      }>;
-    }
-  ): Promise<TotemSerialPort>;
+  requestPort(options?: {
+    filters?: Array<{
+      usbVendorId: number;
+      usbProductId?: number;
+    }>;
+  }): Promise<TotemSerialPort>;
 }
 
 function getSerialAPI(): TotemSerialAPI | null {
@@ -71,9 +55,7 @@ function getSerialAPI(): TotemSerialAPI | null {
   return browser.serial ?? null;
 }
 
-/* --------------------------------------------------
-   Saved port information
--------------------------------------------------- */
+/* Saved port information */
 
 const STORAGE_KEY = "totem-last-working-serial-port";
 
@@ -87,30 +69,20 @@ let pendingPort: SavedPort | null = null;
 
 function savePort(port: SavedPort): void {
   try {
-    localStorage.setItem(
-      STORAGE_KEY,
-      JSON.stringify(port)
-    );
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(port));
   } catch (error) {
-    console.warn(
-      "Unable to remember serial port:",
-      error
-    );
+    console.warn("Unable to remember serial port:", error);
   }
 }
 
 function loadPort(): SavedPort | null {
   try {
     const saved = localStorage.getItem(STORAGE_KEY);
-
     if (!saved) return null;
 
     const parsed: unknown = JSON.parse(saved);
 
-    if (
-      typeof parsed !== "object" ||
-      parsed === null
-    ) {
+    if (typeof parsed !== "object" || parsed === null) {
       return null;
     }
 
@@ -136,16 +108,9 @@ function loadPort(): SavedPort | null {
   }
 }
 
-/* --------------------------------------------------
-   Port identification
--------------------------------------------------- */
+/* Port identification */
 
-function getPortIdentity(
-  port: TotemSerialPort
-): {
-  vendorId: number;
-  productId: number;
-} {
+function getPortIdentity(port: TotemSerialPort) {
   const info = port.getInfo();
 
   return {
@@ -166,9 +131,7 @@ function matchesSavedPort(
   );
 }
 
-/* --------------------------------------------------
-   Create ZMK serial transport
--------------------------------------------------- */
+/* Create ZMK serial transport */
 
 type SerialTransport =
   Awaited<ReturnType<typeof serial_connect>>;
@@ -179,9 +142,7 @@ async function createTransport(
   const abortController = new AbortController();
 
   try {
-    await port.open({
-      baudRate: 12500,
-    });
+    await port.open({ baudRate: 12500 });
   } catch (error) {
     if (
       error instanceof DOMException &&
@@ -251,9 +212,7 @@ async function createTransport(
   };
 }
 
-/* --------------------------------------------------
-   Manual connection
--------------------------------------------------- */
+/* Manual connection */
 
 async function connectManually(): Promise<SerialTransport> {
   const serial = getSerialAPI();
@@ -265,11 +224,8 @@ async function connectManually(): Promise<SerialTransport> {
   }
 
   const selectedPort = await serial.requestPort({});
-
   const ports = await serial.getPorts();
-
   const index = ports.indexOf(selectedPort);
-
   const identity = getPortIdentity(selectedPort);
 
   pendingPort =
@@ -289,9 +245,7 @@ async function connectManually(): Promise<SerialTransport> {
   }
 }
 
-/* --------------------------------------------------
-   Automatic connection
--------------------------------------------------- */
+/* Automatic connection */
 
 async function connectAutomatically(
   saved: SavedPort
@@ -299,9 +253,7 @@ async function connectAutomatically(
   const serial = getSerialAPI();
 
   if (!serial) {
-    throw new Error(
-      "Web Serial is unavailable."
-    );
+    throw new Error("Web Serial is unavailable.");
   }
 
   const ports = await serial.getPorts();
@@ -330,16 +282,14 @@ async function connectAutomatically(
   return createTransport(selectedPort);
 }
 
-/* --------------------------------------------------
-   Connected screen
--------------------------------------------------- */
+/* Connected screen */
 
 function ConnectedScreen({
   disconnect,
   deviceName,
 }: {
   disconnect: () => void | Promise<unknown>;
-  deviceName: string;
+  deviceName: string | undefined;
 }) {
   useEffect(() => {
     if (pendingPort) {
@@ -356,7 +306,7 @@ function ConnectedScreen({
             <span className="status-indicator connected"></span>
 
             <span className="device-name">
-              {deviceName}
+              {deviceName ?? "TOTEM"}
             </span>
           </div>
 
@@ -377,9 +327,7 @@ function ConnectedScreen({
   );
 }
 
-/* --------------------------------------------------
-   Disconnected screen
--------------------------------------------------- */
+/* Disconnected screen */
 
 function DisconnectedScreen({
   connect,
@@ -389,15 +337,11 @@ function DisconnectedScreen({
   connect: (
     transport: typeof serial_connect
   ) => void | Promise<unknown>;
-
   isLoading: boolean;
-
   error: unknown;
 }) {
   const attemptedRef = useRef(false);
-
   const connectRef = useRef(connect);
-
   connectRef.current = connect;
 
   const [autoStatus, setAutoStatus] = useState(
@@ -406,7 +350,6 @@ function DisconnectedScreen({
 
   useEffect(() => {
     if (attemptedRef.current) return;
-
     attemptedRef.current = true;
 
     let cancelled = false;
@@ -418,7 +361,6 @@ function DisconnectedScreen({
         setAutoStatus(
           "Automatic USB connection is not supported by this browser."
         );
-
         return;
       }
 
@@ -428,7 +370,6 @@ function DisconnectedScreen({
         setAutoStatus(
           "Connect manually once to remember your Totem dongle."
         );
-
         return;
       }
 
@@ -441,7 +382,6 @@ function DisconnectedScreen({
           setAutoStatus(
             "No authorized serial ports found. Connect manually."
           );
-
           return;
         }
 
@@ -452,7 +392,6 @@ function DisconnectedScreen({
           setAutoStatus(
             "Saved USB port unavailable. Connect manually."
           );
-
           return;
         }
 
@@ -492,10 +431,7 @@ function DisconnectedScreen({
   return (
     <section className="card connect-card">
       <div className="connect-content">
-
-        <div className="connect-icon">
-          ⌨️
-        </div>
+        <div className="connect-icon">⌨️</div>
 
         <h2>Connect Your Keyboard</h2>
 
@@ -518,9 +454,7 @@ function DisconnectedScreen({
 
         {error != null && (
           <div className="error-message">
-            <p>
-              🚨 {String(error)}
-            </p>
+            <p>🚨 {String(error)}</p>
           </div>
         )}
 
@@ -541,20 +475,16 @@ function DisconnectedScreen({
           Make sure your keyboard is connected and
           has Studio mode enabled.
         </p>
-
       </div>
     </section>
   );
 }
 
-/* --------------------------------------------------
-   Main application
--------------------------------------------------- */
+/* Main application */
 
 function App() {
   return (
     <div className="app">
-
       <header className="app-header">
         <h1>🔋 Battery History</h1>
 
@@ -588,20 +518,15 @@ function App() {
       />
 
       <footer className="app-footer">
-
         <p>
-          <strong>
-            ZMK Battery History Module
-          </strong>
+          <strong>ZMK Battery History Module</strong>
         </p>
 
         <p className="footer-hint">
           Data is stored on your keyboard and fetched
           each time you connect.
         </p>
-
       </footer>
-
     </div>
   );
 }
