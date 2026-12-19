@@ -1,9 +1,9 @@
 /**
  * Battery History Section
  *
- * Custom Totem dashboard.
- * Displays Peripheral 1 and Peripheral 2 simultaneously.
- * Preserves existing ZMK Studio USB communication.
+ * Custom Totem dual-peripheral dashboard.
+ * Displays battery levels, history, and statistics
+ * for both peripherals in aligned rows.
  */
 
 import { useContext, useState, useCallback, useEffect, useRef } from "react";
@@ -18,7 +18,6 @@ import {
   Response,
   Notification,
   BatteryHistoryEntry,
-  DeviceMetadata,
 } from "../proto/zmk/battery_history/battery_history";
 
 import { BatteryHistoryChart } from "./BatteryHistoryChart";
@@ -38,7 +37,6 @@ const PERIPHERAL_IDS = [1, 2];
 
 interface BatteryHistoryData {
   entries: BatteryHistoryEntry[];
-  metadata?: DeviceMetadata;
   currentBatteryLevel: number;
 }
 
@@ -73,7 +71,7 @@ export function BatteryHistorySection() {
     BATTERY_HISTORY_SUBSYSTEM
   );
 
-  // Receive battery history from all connected sources.
+  // Receive battery history notifications.
   useEffect(() => {
     if (!zmkApp || !subsystem) return;
 
@@ -93,11 +91,6 @@ export function BatteryHistorySection() {
 
           const entry = decoded.batteryHistory;
           const sourceId = entry.sourceId;
-
-          console.log(
-            `Battery notification: source=${sourceId}, ` +
-            `entry=${entry.entryIndex}/${entry.totalEntries}`
-          );
 
           if (entry.entryIndex === 0) {
             streamingBuffersRef.current[sourceId] = [];
@@ -149,9 +142,6 @@ export function BatteryHistorySection() {
 
               delete progress[sourceId];
 
-              const previousData =
-                prev.dataBySource[sourceId];
-
               return {
                 ...prev,
 
@@ -164,7 +154,8 @@ export function BatteryHistorySection() {
                       entries.length > 0
                         ? entries[entries.length - 1]
                             .batteryLevel
-                        : previousData?.currentBatteryLevel ?? 0,
+                        : prev.dataBySource[sourceId]
+                            ?.currentBatteryLevel ?? 0,
                   },
                 },
 
@@ -185,7 +176,7 @@ export function BatteryHistorySection() {
     return unsubscribe;
   }, [zmkApp, subsystem]);
 
-  // Request battery history from the dongle.
+  // Request history from all connected peripherals.
   const fetchBatteryHistory = useCallback(async () => {
     if (!zmkApp?.state.connection || !subsystem) return;
 
@@ -359,10 +350,6 @@ export function BatteryHistorySection() {
           <p>
             Battery History module not found on this device.
           </p>
-          <p className="warning-hint">
-            Check that the connected dongle supports
-            ZMK Battery History Studio RPC.
-          </p>
         </div>
       </section>
     );
@@ -462,65 +449,81 @@ export function BatteryHistorySection() {
         </div>
       )}
 
-      {/* Both battery indicators */}
-      <div className="totem-battery-grid">
+      {/* Two-column dashboard */}
+      <div className="totem-dashboard-grid">
+
+        {/* Row 1: Battery percentages */}
         {PERIPHERAL_IDS.map((sourceId) => {
-          const data = dataBySource[sourceId];
+          const peripheral = dataBySource[sourceId];
 
           return (
             <div
-              className="totem-battery-card"
-              key={sourceId}
+              className="totem-dashboard-cell totem-battery-cell"
+              key={`battery-${sourceId}`}
             >
-              {data && data.entries.length > 0 ? (
+              {peripheral && peripheral.entries.length > 0 ? (
                 <BatteryIndicator
-                  level={data.currentBatteryLevel}
+                  level={peripheral.currentBatteryLevel}
                   isLoading={false}
                   label={SOURCE_NAMES[sourceId]}
                 />
               ) : (
                 <div className="battery-unavailable">
-                  <strong>
-                    {SOURCE_NAMES[sourceId]}
-                  </strong>
+                  <strong>{SOURCE_NAMES[sourceId]}</strong>
                   <p>Waiting for battery data...</p>
                 </div>
               )}
             </div>
           );
         })}
-      </div>
 
-      {/* Battery history for both peripherals */}
-      {PERIPHERAL_IDS.map((sourceId) => {
-        const data = dataBySource[sourceId];
+        {/* Row 2: Battery history graphs */}
+        {PERIPHERAL_IDS.map((sourceId) => {
+          const peripheral = dataBySource[sourceId];
 
-        return (
-          <div
-            className="totem-history-panel"
-            key={sourceId}
-          >
-            <div className="chart-section">
-              <h3>
-                Battery Level Over Time (
-                {SOURCE_NAMES[sourceId]})
-              </h3>
+          return (
+            <div
+              className="totem-dashboard-cell totem-chart-cell"
+              key={`chart-${sourceId}`}
+            >
+              <div className="chart-section">
+                <h3>
+                  Battery Level Over Time
+                  <br />
+                  ({SOURCE_NAMES[sourceId]})
+                </h3>
 
-              <BatteryHistoryChart
-                entries={data?.entries ?? []}
-              />
-            </div>
-
-            {data && data.entries.length > 0 && (
-              <div className="stats-section">
-                <BatteryStats
-                  entries={data.entries}
+                <BatteryHistoryChart
+                  entries={peripheral?.entries ?? []}
                 />
               </div>
-            )}
-          </div>
-        );
-      })}
+            </div>
+          );
+        })}
+
+        {/* Row 3: Battery statistics */}
+        {PERIPHERAL_IDS.map((sourceId) => {
+          const peripheral = dataBySource[sourceId];
+
+          return (
+            <div
+              className="totem-dashboard-cell totem-stats-cell"
+              key={`stats-${sourceId}`}
+            >
+              {peripheral && peripheral.entries.length > 0 ? (
+                <BatteryStats
+                  entries={peripheral.entries}
+                />
+              ) : (
+                <p className="totem-no-stats">
+                  Insufficient data
+                </p>
+              )}
+            </div>
+          );
+        })}
+
+      </div>
 
       {lastFetched && (
         <div className="last-updated">
@@ -540,7 +543,21 @@ function BatteryStats({
 }: {
   entries: BatteryHistoryEntry[];
 }) {
-  if (entries.length < 2) return null;
+  if (entries.length < 2) {
+    return (
+      <div className="battery-stats">
+        <h3>📊 Statistics</h3>
+        <div className="stat-item stat-highlight estimated-life">
+          <span className="stat-label">
+            Estimated Remaining Battery Life
+          </span>
+          <span className="stat-value">
+            Insufficient data
+          </span>
+        </div>
+      </div>
+    );
+  }
 
   const levels = entries.map(
     (entry) => entry.batteryLevel
@@ -580,6 +597,27 @@ function BatteryStats({
       <h3>📊 Statistics</h3>
 
       <div className="stats-grid">
+
+        {/* Estimated remaining battery life FIRST */}
+        <div className="stat-item stat-highlight estimated-life">
+          <span className="stat-label">
+            Estimated Remaining Battery Life
+          </span>
+
+          <span className="stat-value">
+            {remainingHours !== null &&
+            remainingHours > 0
+              ? remainingHours > 24
+                ? `${Math.round(
+                    remainingHours / 24
+                  )} days`
+                : `${Math.round(
+                    remainingHours
+                  )} hours`
+              : "Insufficient data"}
+          </span>
+        </div>
+
         <div className="stat-item">
           <span className="stat-value">
             {minLevel}%
@@ -618,24 +656,6 @@ function BatteryStats({
           </span>
         </div>
 
-        {remainingHours !== null &&
-          remainingHours > 0 && (
-            <div className="stat-item stat-highlight">
-              <span className="stat-value">
-                {remainingHours > 24
-                  ? `${Math.round(
-                      remainingHours / 24
-                    )}d`
-                  : `${Math.round(
-                      remainingHours
-                    )}h`}
-              </span>
-
-              <span className="stat-label">
-                Est. Remaining
-              </span>
-            </div>
-          )}
       </div>
     </div>
   );
