@@ -1,9 +1,18 @@
 /**
- * ZMK Battery History Module
- * Totem Battery Monitor with automatic USB reconnection.
+ * Totem Battery Monitor
+ *
+ * Automatic USB serial reconnection.
+ *
+ * Features:
+ * - Remembers the last successfully connected serial port
+ * - Attempts automatic reconnection on page load
+ * - Supports multiple authorized serial ports
+ * - Preserves manual USB connection
+ * - Preserves the existing battery dashboard
  */
 
 import { useEffect, useRef, useState } from "react";
+
 import "./App.css";
 
 import {
@@ -19,14 +28,16 @@ import {
   BATTERY_HISTORY_SUBSYSTEM,
 } from "./components/BatteryHistorySection";
 
-/**
- * Web Serial API types.
- * These declarations allow TypeScript to recognize
- * previously authorized serial ports.
- */
+export const SUBSYSTEM_IDENTIFIER =
+  BATTERY_HISTORY_SUBSYSTEM;
 
-interface SerialPort {
+/* --------------------------------------------------
+   Web Serial types
+-------------------------------------------------- */
+
+interface TotemSerialPort {
   open(options: { baudRate: number }): Promise<void>;
+
   close(): Promise<void>;
 
   getInfo(): {
@@ -35,32 +46,142 @@ interface SerialPort {
   };
 
   readonly readable: ReadableStream<Uint8Array> | null;
+
   readonly writable: WritableStream<Uint8Array> | null;
 }
 
-interface SerialAPI {
-  getPorts(): Promise<SerialPort[]>;
+interface TotemSerialAPI {
+  getPorts(): Promise<TotemSerialPort[]>;
+
+  requestPort(
+    options?: {
+      filters?: Array<{
+        usbVendorId: number;
+        usbProductId?: number;
+      }>;
+    }
+  ): Promise<TotemSerialPort>;
 }
 
-declare global {
-  interface Navigator {
-    serial: SerialAPI;
+function getSerialAPI(): TotemSerialAPI | null {
+  const browser = navigator as Navigator & {
+    serial?: TotemSerialAPI;
+  };
+
+  return browser.serial ?? null;
+}
+
+/* --------------------------------------------------
+   Saved port information
+-------------------------------------------------- */
+
+const STORAGE_KEY = "totem-last-working-serial-port";
+
+interface SavedPort {
+  index: number;
+  vendorId: number;
+  productId: number;
+}
+
+let pendingPort: SavedPort | null = null;
+
+function savePort(port: SavedPort): void {
+  try {
+    localStorage.setItem(
+      STORAGE_KEY,
+      JSON.stringify(port)
+    );
+  } catch (error) {
+    console.warn(
+      "Unable to remember serial port:",
+      error
+    );
   }
 }
 
-export const SUBSYSTEM_IDENTIFIER =
-  BATTERY_HISTORY_SUBSYSTEM;
+function loadPort(): SavedPort | null {
+  try {
+    const saved = localStorage.getItem(STORAGE_KEY);
 
-/**
- * Connect to a previously authorized USB serial port.
- */
-async function connectToAuthorizedPort(
-  port: SerialPort
-): ReturnType<typeof serial_connect> {
+    if (!saved) return null;
+
+    const parsed: unknown = JSON.parse(saved);
+
+    if (
+      typeof parsed !== "object" ||
+      parsed === null
+    ) {
+      return null;
+    }
+
+    const port = parsed as Partial<SavedPort>;
+
+    if (
+      typeof port.index !== "number" ||
+      !Number.isInteger(port.index) ||
+      port.index < 0 ||
+      typeof port.vendorId !== "number" ||
+      typeof port.productId !== "number"
+    ) {
+      return null;
+    }
+
+    return {
+      index: port.index,
+      vendorId: port.vendorId,
+      productId: port.productId,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/* --------------------------------------------------
+   Port identification
+-------------------------------------------------- */
+
+function getPortIdentity(
+  port: TotemSerialPort
+): {
+  vendorId: number;
+  productId: number;
+} {
+  const info = port.getInfo();
+
+  return {
+    vendorId: info.usbVendorId ?? 0,
+    productId: info.usbProductId ?? 0,
+  };
+}
+
+function matchesSavedPort(
+  port: TotemSerialPort,
+  saved: SavedPort
+): boolean {
+  const identity = getPortIdentity(port);
+
+  return (
+    identity.vendorId === saved.vendorId &&
+    identity.productId === saved.productId
+  );
+}
+
+/* --------------------------------------------------
+   Create ZMK serial transport
+-------------------------------------------------- */
+
+type SerialTransport =
+  Awaited<ReturnType<typeof serial_connect>>;
+
+async function createTransport(
+  port: TotemSerialPort
+): Promise<SerialTransport> {
   const abortController = new AbortController();
 
   try {
-    await port.open({ baudRate: 12500 });
+    await port.open({
+      baudRate: 12500,
+    });
   } catch (error) {
     if (
       error instanceof DOMException &&
@@ -81,53 +202,185 @@ async function connectToAuthorizedPort(
     `${info.usbVendorId ?? 0}:` +
     `${info.usbProductId ?? 0}`;
 
-  const cleanup = async () => {
-    try {
-      await port.readable?.cancel();
-    } catch {
-      // Stream may already be closed.
-    }
+  const readable = port.readable;
+  const writable = port.writable;
 
-    try {
-      await port.writable?.close();
-    } catch {
-      // Stream may already be closed.
-    }
-
+  if (!readable || !writable) {
     try {
       await port.close();
     } catch {
-      // Port may already be closed.
+      // Ignore cleanup errors.
     }
-  };
+
+    throw new Error(
+      "The serial port does not provide the required streams."
+    );
+  }
 
   abortController.signal.addEventListener(
     "abort",
     () => {
-      void cleanup();
+      void (async () => {
+        try {
+          await readable.cancel();
+        } catch {
+          // Stream may be locked or closed.
+        }
+
+        try {
+          await writable.close();
+        } catch {
+          // Stream may be locked or closed.
+        }
+
+        try {
+          await port.close();
+        } catch {
+          // Port may already be closed.
+        }
+      })();
     },
     { once: true }
   );
 
-  if (!port.readable || !port.writable) {
-    await cleanup();
-
-    throw new Error(
-      "The Totem serial port did not provide readable and writable streams."
-    );
-  }
-
   return {
     label,
     abortController,
-    readable: port.readable,
-    writable: port.writable,
+    readable,
+    writable,
   };
 }
 
-/**
- * Disconnected screen with automatic USB reconnection.
- */
+/* --------------------------------------------------
+   Manual connection
+-------------------------------------------------- */
+
+async function connectManually(): Promise<SerialTransport> {
+  const serial = getSerialAPI();
+
+  if (!serial) {
+    throw new Error(
+      "Web Serial is unavailable. Use Chrome or Edge."
+    );
+  }
+
+  const selectedPort = await serial.requestPort({});
+
+  const ports = await serial.getPorts();
+
+  const index = ports.indexOf(selectedPort);
+
+  const identity = getPortIdentity(selectedPort);
+
+  pendingPort =
+    index >= 0
+      ? {
+          index,
+          vendorId: identity.vendorId,
+          productId: identity.productId,
+        }
+      : null;
+
+  try {
+    return await createTransport(selectedPort);
+  } catch (error) {
+    pendingPort = null;
+    throw error;
+  }
+}
+
+/* --------------------------------------------------
+   Automatic connection
+-------------------------------------------------- */
+
+async function connectAutomatically(
+  saved: SavedPort
+): Promise<SerialTransport> {
+  const serial = getSerialAPI();
+
+  if (!serial) {
+    throw new Error(
+      "Web Serial is unavailable."
+    );
+  }
+
+  const ports = await serial.getPorts();
+
+  if (ports.length === 0) {
+    throw new Error(
+      "No authorized serial ports are available."
+    );
+  }
+
+  const selectedPort = ports[saved.index];
+
+  if (!selectedPort) {
+    throw new Error(
+      "The previously selected serial port is unavailable."
+    );
+  }
+
+  if (!matchesSavedPort(selectedPort, saved)) {
+    throw new Error(
+      "The saved USB device no longer matches. " +
+      "Please connect manually."
+    );
+  }
+
+  return createTransport(selectedPort);
+}
+
+/* --------------------------------------------------
+   Connected screen
+-------------------------------------------------- */
+
+function ConnectedScreen({
+  disconnect,
+  deviceName,
+}: {
+  disconnect: () => void | Promise<unknown>;
+  deviceName: string;
+}) {
+  useEffect(() => {
+    if (pendingPort) {
+      savePort(pendingPort);
+      pendingPort = null;
+    }
+  }, []);
+
+  return (
+    <>
+      <section className="card device-card">
+        <div className="device-status">
+          <div className="device-info">
+            <span className="status-indicator connected"></span>
+
+            <span className="device-name">
+              {deviceName}
+            </span>
+          </div>
+
+          <button
+            type="button"
+            className="btn btn-secondary btn-small"
+            onClick={() => {
+              void disconnect();
+            }}
+          >
+            Disconnect
+          </button>
+        </div>
+      </section>
+
+      <BatteryHistorySection />
+    </>
+  );
+}
+
+/* --------------------------------------------------
+   Disconnected screen
+-------------------------------------------------- */
+
 function DisconnectedScreen({
   connect,
   isLoading,
@@ -136,17 +389,20 @@ function DisconnectedScreen({
   connect: (
     transport: typeof serial_connect
   ) => void | Promise<unknown>;
+
   isLoading: boolean;
+
   error: unknown;
 }) {
   const attemptedRef = useRef(false);
 
+  const connectRef = useRef(connect);
+
+  connectRef.current = connect;
+
   const [autoStatus, setAutoStatus] = useState(
     "Checking for your Totem dongle..."
   );
-
-  const connectRef = useRef(connect);
-  connectRef.current = connect;
 
   useEffect(() => {
     if (attemptedRef.current) return;
@@ -155,43 +411,57 @@ function DisconnectedScreen({
 
     let cancelled = false;
 
-    async function tryAutoConnect() {
-      if (!("serial" in navigator)) {
+    async function attemptReconnect() {
+      const serial = getSerialAPI();
+
+      if (!serial) {
         setAutoStatus(
           "Automatic USB connection is not supported by this browser."
         );
+
+        return;
+      }
+
+      const saved = loadPort();
+
+      if (!saved) {
+        setAutoStatus(
+          "Connect manually once to remember your Totem dongle."
+        );
+
         return;
       }
 
       try {
-        const ports = await navigator.serial.getPorts();
+        const ports = await serial.getPorts();
 
         if (cancelled) return;
 
         if (ports.length === 0) {
           setAutoStatus(
-            "No previously authorized dongle found. " +
-            "Use Connect via USB once."
+            "No authorized serial ports found. Connect manually."
           );
+
           return;
         }
 
-        if (ports.length > 1) {
+        if (
+          !ports[saved.index] ||
+          !matchesSavedPort(ports[saved.index], saved)
+        ) {
           setAutoStatus(
-            "Multiple authorized serial devices found. " +
-            "Please connect manually."
+            "Saved USB port unavailable. Connect manually."
           );
+
           return;
         }
-
-        const port = ports[0];
 
         setAutoStatus(
-          "Previously authorized USB device found. Connecting..."
+          "Reconnecting to your saved Totem dongle..."
         );
 
         const transport = () =>
-          connectToAuthorizedPort(port);
+          connectAutomatically(saved);
 
         await connectRef.current(transport);
 
@@ -200,20 +470,19 @@ function DisconnectedScreen({
         }
       } catch (connectionError) {
         console.error(
-          "Automatic Totem connection failed:",
+          "Automatic connection failed:",
           connectionError
         );
 
         if (!cancelled) {
           setAutoStatus(
-            "Automatic connection failed. " +
-            "You can still connect manually."
+            "Automatic connection failed. Please connect manually."
           );
         }
       }
     }
 
-    void tryAutoConnect();
+    void attemptReconnect();
 
     return () => {
       cancelled = true;
@@ -223,7 +492,10 @@ function DisconnectedScreen({
   return (
     <section className="card connect-card">
       <div className="connect-content">
-        <div className="connect-icon">⌨️</div>
+
+        <div className="connect-icon">
+          ⌨️
+        </div>
 
         <h2>Connect Your Keyboard</h2>
 
@@ -246,7 +518,9 @@ function DisconnectedScreen({
 
         {error != null && (
           <div className="error-message">
-            <p>🚨 {String(error)}</p>
+            <p>
+              🚨 {String(error)}
+            </p>
           </div>
         )}
 
@@ -254,7 +528,10 @@ function DisconnectedScreen({
           <button
             type="button"
             className="btn btn-primary btn-large"
-            onClick={() => connect(serial_connect)}
+            onClick={() => {
+              pendingPort = null;
+              void connect(connectManually);
+            }}
           >
             🔌 Connect via USB
           </button>
@@ -264,17 +541,20 @@ function DisconnectedScreen({
           Make sure your keyboard is connected and
           has Studio mode enabled.
         </p>
+
       </div>
     </section>
   );
 }
 
-/**
- * Main application.
- */
+/* --------------------------------------------------
+   Main application
+-------------------------------------------------- */
+
 function App() {
   return (
     <div className="app">
+
       <header className="app-header">
         <h1>🔋 Battery History</h1>
 
@@ -300,42 +580,28 @@ function App() {
           disconnect,
           deviceName,
         }) => (
-          <>
-            <section className="card device-card">
-              <div className="device-status">
-                <div className="device-info">
-                  <span className="status-indicator connected"></span>
-
-                  <span className="device-name">
-                    {deviceName}
-                  </span>
-                </div>
-
-                <button
-                  type="button"
-                  className="btn btn-secondary btn-small"
-                  onClick={disconnect}
-                >
-                  Disconnect
-                </button>
-              </div>
-            </section>
-
-            <BatteryHistorySection />
-          </>
+          <ConnectedScreen
+            disconnect={disconnect}
+            deviceName={deviceName}
+          />
         )}
       />
 
       <footer className="app-footer">
+
         <p>
-          <strong>ZMK Battery History Module</strong>
+          <strong>
+            ZMK Battery History Module
+          </strong>
         </p>
 
         <p className="footer-hint">
           Data is stored on your keyboard and fetched
           each time you connect.
         </p>
+
       </footer>
+
     </div>
   );
 }
