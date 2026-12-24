@@ -1,8 +1,9 @@
 /**
  * Totem Battery History Section
  *
- * Dual-peripheral dashboard with conservative battery statistics.
- * Keeps the existing ZMK Studio communication protocol.
+ * Dual-peripheral dashboard.
+ * Battery-life estimates use only data stored on the keyboard,
+ * and account for timestamp resets, charging, and whole-number readings.
  */
 
 import { useContext, useState, useCallback, useEffect, useRef } from "react";
@@ -51,39 +52,178 @@ interface BatteryHistoryState {
   streamingProgressBySource: Record<number, StreamingProgress>;
 }
 
+/* ==================================================
+   Battery estimation
+   ================================================== */
+
+// A rise of this many points above a session's low point means it was charged.
+const CHARGE_RISE = 3;
+
+// Sessions shorter than this are too short to contribute.
+const MIN_SESSION_HOURS = 1;
+
+// Total observed time needed before showing any estimate.
+const MIN_TOTAL_HOURS = 12;
+
+interface SessionPoint {
+  hours: number;
+  level: number;
+}
+
+interface BatteryEstimate {
+  observedHours: number;
+  sessions: number;
+  drop: number;
+  uncertainty: number;
+  currentLevel: number;
+}
+
+function isValidEntry(entry: BatteryHistoryEntry): boolean {
+  return (
+    Number.isFinite(entry.timestamp) &&
+    Number.isFinite(entry.batteryLevel) &&
+    entry.batteryLevel >= 0 &&
+    entry.batteryLevel <= 100
+  );
+}
+
 /**
- * Return the latest continuous timestamp segment.
- *
- * A timestamp decrease indicates a possible reboot.
- * We cannot reconstruct the real time between reboots,
- * so earlier segments are excluded from drain calculations.
+ * Split history into discharge sessions.
+ * A new session starts on a timestamp reset (reboot)
+ * or when the battery rises noticeably (charging).
  */
-function getLatestSegment(
+function splitIntoSessions(
   entries: BatteryHistoryEntry[]
-): BatteryHistoryEntry[] {
-  if (entries.length === 0) return [];
+): SessionPoint[][] {
+  const sessions: SessionPoint[][] = [];
+  let current: SessionPoint[] = [];
+  let previousTimestamp: number | null = null;
+  let sessionMinimum = Infinity;
 
-  let startIndex = 0;
+  for (const entry of entries) {
+    if (!isValidEntry(entry)) continue;
 
-  for (let i = 1; i < entries.length; i++) {
-    if (
-      !Number.isFinite(entries[i].timestamp) ||
-      entries[i].timestamp <= entries[i - 1].timestamp
-    ) {
-      startIndex = i;
+    const reset =
+      previousTimestamp !== null &&
+      entry.timestamp <= previousTimestamp;
+
+    const charged =
+      current.length > 0 &&
+      entry.batteryLevel - sessionMinimum >= CHARGE_RISE;
+
+    if (reset || charged) {
+      if (current.length > 0) sessions.push(current);
+      current = [];
+      sessionMinimum = Infinity;
     }
+
+    current.push({
+      hours: entry.timestamp / 3600,
+      level: entry.batteryLevel,
+    });
+
+    sessionMinimum = Math.min(sessionMinimum, entry.batteryLevel);
+    previousTimestamp = entry.timestamp;
   }
 
-  return entries
-    .slice(startIndex)
-    .filter(
-      (entry) =>
-        Number.isFinite(entry.timestamp) &&
-        Number.isFinite(entry.batteryLevel) &&
-        entry.batteryLevel >= 0 &&
-        entry.batteryLevel <= 100
-    );
+  if (current.length > 0) sessions.push(current);
+
+  return sessions;
 }
+
+/**
+ * Fit a straight line through a session's readings.
+ * Returns the session length and the fitted battery drop.
+ */
+function measureSession(points: SessionPoint[]): {
+  hours: number;
+  drop: number;
+} {
+  if (points.length < 2) return { hours: 0, drop: 0 };
+
+  const duration =
+    points[points.length - 1].hours - points[0].hours;
+
+  if (duration <= 0) return { hours: 0, drop: 0 };
+
+  const meanTime =
+    points.reduce((sum, p) => sum + p.hours, 0) / points.length;
+
+  const meanLevel =
+    points.reduce((sum, p) => sum + p.level, 0) / points.length;
+
+  let numerator = 0;
+  let denominator = 0;
+
+  for (const p of points) {
+    numerator += (p.hours - meanTime) * (p.level - meanLevel);
+    denominator += (p.hours - meanTime) ** 2;
+  }
+
+  const slopePerHour =
+    denominator > 0 ? numerator / denominator : 0;
+
+  return {
+    hours: duration,
+    drop: -slopePerHour * duration,
+  };
+}
+
+function estimateBattery(
+  entries: BatteryHistoryEntry[]
+): BatteryEstimate | null {
+  const validEntries = entries.filter(isValidEntry);
+
+  if (validEntries.length === 0) return null;
+
+  const currentLevel =
+    validEntries[validEntries.length - 1].batteryLevel;
+
+  let observedHours = 0;
+  let drop = 0;
+  let sessions = 0;
+
+  for (const session of splitIntoSessions(entries)) {
+    const result = measureSession(session);
+
+    if (result.hours < MIN_SESSION_HOURS) continue;
+
+    observedHours += result.hours;
+    drop += result.drop;
+    sessions += 1;
+  }
+
+  // Whole-number readings: about ±1 point of uncertainty,
+  // plus a little more for each additional session.
+  const uncertainty =
+    sessions > 0 ? 1 + 0.5 * (sessions - 1) : 1;
+
+  return {
+    observedHours,
+    sessions,
+    drop: Math.max(0, drop),
+    uncertainty,
+    currentLevel,
+  };
+}
+
+function formatLife(hours: number): string {
+  if (!Number.isFinite(hours) || hours >= 24 * 365) {
+    return "1+ year";
+  }
+
+  if (hours >= 48) return `${Math.round(hours / 24)} days`;
+
+  return `${Math.max(1, Math.round(hours))} hours`;
+}
+
+function formatRate(rate: number): string {
+  return rate < 0.1 ? rate.toFixed(3) : rate.toFixed(2);
+}
+
+/* ==================================================
+   Main section
+   ================================================== */
 
 export function BatteryHistorySection() {
   const zmkApp = useContext(ZMKAppContext);
@@ -392,262 +532,4 @@ export function BatteryHistorySection() {
             </span>
           </button>
 
-          <button
-            type="button"
-            className="btn btn-icon btn-danger"
-            onClick={clearBatteryHistory}
-            disabled={isLoading || isStreaming}
-            title="Clear battery history"
-          >
-            🗑️
-          </button>
-        </div>
-      </div>
-
-      <p className="totem-dashboard-description">
-        Battery levels for both halves of your Totem keyboard.
-      </p>
-
-      {streamingSources.map((sourceId) => {
-        const progress = streamingProgressBySource[sourceId];
-
-        return (
-          <div
-            key={sourceId}
-            className="streaming-progress"
-          >
-            <span className="progress-label">
-              Receiving data from{" "}
-              {SOURCE_NAMES[sourceId] || `Source ${sourceId}`}...
-            </span>
-
-            <div className="progress-bar">
-              <div
-                className="progress-fill"
-                style={{
-                  width:
-                    progress.total > 0
-                      ? `${Math.min(
-                          100,
-                          (progress.current / progress.total) * 100
-                        )}%`
-                      : "0%",
-                }}
-              />
-            </div>
-
-            <span className="progress-text">
-              {progress.current} / {progress.total}
-            </span>
-          </div>
-        );
-      })}
-
-      {error && (
-        <div className="error-message">
-          <p>⚠️ {error}</p>
-        </div>
-      )}
-
-      <div className="totem-dashboard-grid">
-        {/* Row 1: Battery percentages */}
-        {PERIPHERAL_IDS.map((sourceId) => {
-          const peripheral = dataBySource[sourceId];
-
-          return (
-            <div
-              className="totem-dashboard-cell totem-battery-cell"
-              key={`battery-${sourceId}`}
-            >
-              {peripheral && peripheral.entries.length > 0 ? (
-                <BatteryIndicator
-                  level={peripheral.currentBatteryLevel}
-                  isLoading={false}
-                  label={SOURCE_NAMES[sourceId]}
-                />
-              ) : (
-                <div className="battery-unavailable">
-                  <strong>{SOURCE_NAMES[sourceId]}</strong>
-                  <p>Waiting for battery data...</p>
-                </div>
-              )}
-            </div>
-          );
-        })}
-
-        {/* Row 2: Battery-history graphs */}
-        {PERIPHERAL_IDS.map((sourceId) => {
-          const peripheral = dataBySource[sourceId];
-
-          return (
-            <div
-              className="totem-dashboard-cell totem-chart-cell"
-              key={`chart-${sourceId}`}
-            >
-              <div className="chart-section">
-                <h3>
-                  Battery Level Over Time
-                  <br />
-                  ({SOURCE_NAMES[sourceId]})
-                </h3>
-
-                <BatteryHistoryChart
-                  entries={peripheral?.entries ?? []}
-                />
-              </div>
-            </div>
-          );
-        })}
-
-        {/* Row 3: Battery statistics */}
-        {PERIPHERAL_IDS.map((sourceId) => {
-          const peripheral = dataBySource[sourceId];
-
-          return (
-            <div
-              className="totem-dashboard-cell totem-stats-cell"
-              key={`stats-${sourceId}`}
-            >
-              {peripheral && peripheral.entries.length > 0 ? (
-                <BatteryStats entries={peripheral.entries} />
-              ) : (
-                <p className="totem-no-stats">
-                  Insufficient data
-                </p>
-              )}
-            </div>
-          );
-        })}
-      </div>
-
-      {lastFetched && (
-        <div className="last-updated">
-          Last updated: {lastFetched.toLocaleTimeString()}
-        </div>
-      )}
-    </section>
-  );
-}
-
-/**
- * Conservative battery statistics.
- *
- * Uses only the latest uninterrupted timestamp segment.
- * Requires at least 48 hours and 5 percentage points
- * of net discharge before estimating remaining life.
- */
-function BatteryStats({
-  entries,
-}: {
-  entries: BatteryHistoryEntry[];
-}) {
-  const validEntries = entries.filter(
-    (entry) =>
-      Number.isFinite(entry.batteryLevel) &&
-      entry.batteryLevel >= 0 &&
-      entry.batteryLevel <= 100
-  );
-
-  const levels = validEntries.map((entry) => entry.batteryLevel);
-
-  const minLevel =
-    levels.length > 0 ? Math.min(...levels) : null;
-
-  const maxLevel =
-    levels.length > 0 ? Math.max(...levels) : null;
-
-  const avgLevel =
-    levels.length > 0
-      ? Math.round(
-          levels.reduce((sum, level) => sum + level, 0) /
-            levels.length
-        )
-      : null;
-
-  const segment = getLatestSegment(entries);
-
-  const firstEntry = segment[0];
-  const lastEntry = segment[segment.length - 1];
-
-  const timeDiffHours =
-    firstEntry && lastEntry
-      ? (lastEntry.timestamp - firstEntry.timestamp) / 3600
-      : 0;
-
-  const levelDiff =
-    firstEntry && lastEntry
-      ? firstEntry.batteryLevel - lastEntry.batteryLevel
-      : 0;
-
-  const reliable =
-    segment.length >= 2 &&
-    timeDiffHours >= 48 &&
-    levelDiff >= 5;
-
-  const drainRate =
-    reliable ? levelDiff / timeDiffHours : null;
-
-  const remainingHours =
-    drainRate !== null &&
-    drainRate > 0 &&
-    lastEntry
-      ? lastEntry.batteryLevel / drainRate
-      : null;
-
-  const remainingText =
-    remainingHours === null
-      ? "Insufficient data"
-      : remainingHours >= 24
-        ? `${Math.round(remainingHours / 24)} days`
-        : `${Math.round(remainingHours)} hours`;
-
-  return (
-    <div className="battery-stats">
-      <h3>📊 Statistics</h3>
-
-      <div className="stats-grid">
-        <div className="stat-item stat-highlight estimated-life">
-          <span className="stat-label">
-            Estimated Remaining Battery Life
-          </span>
-
-          <span className="stat-value">
-            {remainingText}
-          </span>
-        </div>
-
-        <div className="stat-item">
-          <span className="stat-value">
-            {minLevel === null ? "—" : `${minLevel}%`}
-          </span>
-          <span className="stat-label">Minimum</span>
-        </div>
-
-        <div className="stat-item">
-          <span className="stat-value">
-            {maxLevel === null ? "—" : `${maxLevel}%`}
-          </span>
-          <span className="stat-label">Maximum</span>
-        </div>
-
-        <div className="stat-item">
-          <span className="stat-value">
-            {avgLevel === null ? "—" : `${avgLevel}%`}
-          </span>
-          <span className="stat-label">Average</span>
-        </div>
-
-        <div className="stat-item">
-          <span className="stat-value">
-            {drainRate === null
-              ? "—"
-              : `${drainRate.toFixed(2)}%/h`}
-          </span>
-          <span className="stat-label">Drain Rate</span>
-        </div>
-      </div>
-    </div>
-  );
-}
-
-export default BatteryHistorySection;
+    
