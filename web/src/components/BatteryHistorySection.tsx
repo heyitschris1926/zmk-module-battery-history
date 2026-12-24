@@ -532,4 +532,278 @@ export function BatteryHistorySection() {
             </span>
           </button>
 
-    
+          <button
+            type="button"
+            className="btn btn-icon btn-danger"
+            onClick={clearBatteryHistory}
+            disabled={isLoading || isStreaming}
+            title="Clear battery history"
+          >
+            🗑️
+          </button>
+        </div>
+      </div>
+
+      <p className="totem-dashboard-description">
+        Battery levels for both halves of your Totem keyboard.
+      </p>
+
+      {streamingSources.map((sourceId) => {
+        const progress = streamingProgressBySource[sourceId];
+
+        return (
+          <div
+            key={sourceId}
+            className="streaming-progress"
+          >
+            <span className="progress-label">
+              Receiving data from{" "}
+              {SOURCE_NAMES[sourceId] || `Source ${sourceId}`}...
+            </span>
+
+            <div className="progress-bar">
+              <div
+                className="progress-fill"
+                style={{
+                  width:
+                    progress.total > 0
+                      ? `${Math.min(
+                          100,
+                          (progress.current / progress.total) * 100
+                        )}%`
+                      : "0%",
+                }}
+              />
+            </div>
+
+            <span className="progress-text">
+              {progress.current} / {progress.total}
+            </span>
+          </div>
+        );
+      })}
+
+      {error && (
+        <div className="error-message">
+          <p>⚠️ {error}</p>
+        </div>
+      )}
+
+      <div className="totem-dashboard-grid">
+        {/* Row 1: Battery percentages */}
+        {PERIPHERAL_IDS.map((sourceId) => {
+          const peripheral = dataBySource[sourceId];
+
+          return (
+            <div
+              className="totem-dashboard-cell totem-battery-cell"
+              key={`battery-${sourceId}`}
+            >
+              {peripheral && peripheral.entries.length > 0 ? (
+                <BatteryIndicator
+                  level={peripheral.currentBatteryLevel}
+                  isLoading={false}
+                  label={SOURCE_NAMES[sourceId]}
+                />
+              ) : (
+                <div className="battery-unavailable">
+                  <strong>{SOURCE_NAMES[sourceId]}</strong>
+                  <p>Waiting for battery data...</p>
+                </div>
+              )}
+            </div>
+          );
+        })}
+
+        {/* Row 2: Battery-history graphs */}
+        {PERIPHERAL_IDS.map((sourceId) => {
+          const peripheral = dataBySource[sourceId];
+
+          return (
+            <div
+              className="totem-dashboard-cell totem-chart-cell"
+              key={`chart-${sourceId}`}
+            >
+              <div className="chart-section">
+                <h3>
+                  Battery Level Over Time
+                  <br />
+                  ({SOURCE_NAMES[sourceId]})
+                </h3>
+
+                <BatteryHistoryChart
+                  entries={peripheral?.entries ?? []}
+                />
+              </div>
+            </div>
+          );
+        })}
+
+        {/* Row 3: Battery statistics */}
+        {PERIPHERAL_IDS.map((sourceId) => {
+          const peripheral = dataBySource[sourceId];
+
+          return (
+            <div
+              className="totem-dashboard-cell totem-stats-cell"
+              key={`stats-${sourceId}`}
+            >
+              {peripheral && peripheral.entries.length > 0 ? (
+                <BatteryStats entries={peripheral.entries} />
+              ) : (
+                <p className="totem-no-stats">
+                  Insufficient data
+                </p>
+              )}
+            </div>
+          );
+        })}
+      </div>
+
+      {lastFetched && (
+        <div className="last-updated">
+          Last updated: {lastFetched.toLocaleTimeString()}
+        </div>
+      )}
+    </section>
+  );
+}
+
+/* ==================================================
+   Statistics
+   ================================================== */
+
+function BatteryStats({
+  entries,
+}: {
+  entries: BatteryHistoryEntry[];
+}) {
+  const levels = entries
+    .filter(isValidEntry)
+    .map((entry) => entry.batteryLevel);
+
+  const minLevel =
+    levels.length > 0 ? Math.min(...levels) : null;
+
+  const maxLevel =
+    levels.length > 0 ? Math.max(...levels) : null;
+
+  const avgLevel =
+    levels.length > 0
+      ? Math.round(
+          levels.reduce((sum, level) => sum + level, 0) /
+            levels.length
+        )
+      : null;
+
+  const estimate = estimateBattery(entries);
+
+  let remainingText = "Insufficient data";
+  let drainText = "—";
+  let basisText = "";
+
+  if (estimate) {
+    const {
+      observedHours,
+      sessions,
+      drop,
+      uncertainty,
+      currentLevel,
+    } = estimate;
+
+    const hoursText = `${Math.round(observedHours)}h of data`;
+    const sessionText =
+      sessions === 1 ? "1 session" : `${sessions} sessions`;
+
+    if (observedHours < MIN_TOTAL_HOURS) {
+      remainingText = "Collecting data";
+      basisText = `${hoursText} so far · needs ${MIN_TOTAL_HOURS}h`;
+    } else {
+      // Highest drain rate consistent with the readings.
+      const maxRate = (drop + uncertainty) / observedHours;
+      const minLife = currentLevel / maxRate;
+
+      if (drop - uncertainty <= 0) {
+        // Drop too small to measure precisely: show a lower bound.
+        remainingText = `More than ${formatLife(minLife)}`;
+        drainText = `< ${formatRate(maxRate)}%/h`;
+        basisText = `Early estimate · ${hoursText} · ${sessionText}`;
+      } else {
+        const rate = drop / observedHours;
+        const minRate = (drop - uncertainty) / observedHours;
+
+        const likelyLife = currentLevel / rate;
+        const maxLife = currentLevel / minRate;
+
+        const confidence =
+          observedHours >= 168 && drop >= 5
+            ? "Established"
+            : "Preliminary";
+
+        remainingText = `~${formatLife(likelyLife)}`;
+        drainText = `${formatRate(rate)}%/h`;
+        basisText =
+          `Range ${formatLife(minLife)}–${formatLife(maxLife)} · ` +
+          `${confidence} · ${hoursText} · ${sessionText}`;
+      }
+    }
+  }
+
+  return (
+    <div className="battery-stats">
+      <h3>📊 Statistics</h3>
+
+      <div className="stats-grid">
+        <div className="stat-item stat-highlight estimated-life">
+          <span className="stat-label">
+            Estimated Remaining Battery Life
+          </span>
+
+          <span className="stat-value">{remainingText}</span>
+
+          {basisText && (
+            <span
+              style={{
+                order: 2,
+                marginTop: 8,
+                fontSize: "0.7rem",
+                opacity: 0.8,
+                textAlign: "center",
+              }}
+            >
+              {basisText}
+            </span>
+          )}
+        </div>
+
+        <div className="stat-item">
+          <span className="stat-value">
+            {minLevel === null ? "—" : `${minLevel}%`}
+          </span>
+          <span className="stat-label">Minimum</span>
+        </div>
+
+        <div className="stat-item">
+          <span className="stat-value">
+            {maxLevel === null ? "—" : `${maxLevel}%`}
+          </span>
+          <span className="stat-label">Maximum</span>
+        </div>
+
+        <div className="stat-item">
+          <span className="stat-value">
+            {avgLevel === null ? "—" : `${avgLevel}%`}
+          </span>
+          <span className="stat-label">Average</span>
+        </div>
+
+        <div className="stat-item">
+          <span className="stat-value">{drainText}</span>
+          <span className="stat-label">Drain Rate</span>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export default BatteryHistorySection;
